@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+icon_preview.png
+*.log
+alerts*.json
+.claude/
