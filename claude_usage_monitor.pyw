@@ -1,19 +1,24 @@
 """
-Claude Usage Monitor - a small always-on-top Windows desktop widget.
+Claude Usage Monitor - a small always-on-top desktop widget for Windows and macOS.
 
 Shows, refreshed live:
   * Plan limits (5-hour session and weekly %) from your Claude account, using the
-    sign-in Claude Code already stores in %USERPROFILE%\\.claude\\.credentials.json
-    (the same numbers /usage shows in Claude Code). Unofficial endpoint: if it fails,
-    the rest of the app still works. When that sign-in has expired, the app runs one
-    tiny hidden `claude -p ... --model haiku` request so Claude Code renews it itself
-    (at most once per 10 minutes).
+    sign-in Claude Code already saves (Windows: ~/.claude/.credentials.json,
+    macOS: the Keychain) - the same numbers /usage shows in Claude Code.
+    Unofficial endpoint: if it fails, the rest of the app still works. When that
+    sign-in has expired, the app runs one tiny hidden `claude -p ... --model haiku`
+    request so Claude Code renews it itself (at most once per 10 minutes).
   * Claude Code token usage parsed from the local session logs in
-    %USERPROFILE%\\.claude\\projects\\**\\*.jsonl (current 5-hour block, today, 7 days,
+    ~/.claude/projects/**/*.jsonl (current 5-hour block, today, 7 days,
     per model, burn rate and a 60-minute activity chart).
 
-Run:  pythonw claude_usage_monitor.pyw     (no console window)
-Needs only the Python standard library (tkinter).
+Run:
+  Windows:  pythonw claude_usage_monitor.pyw          (no console window)
+  macOS:    python3 claude_usage_monitor.pyw
+            python3 claude_usage_monitor.pyw --install-login-item   (start at login)
+Needs only the Python standard library (tkinter). On macOS, the menu-bar item
+additionally needs PyObjC (`pip3 install pyobjc-framework-Cocoa`); without it
+the app uses the Dock instead.
 """
 
 import ctypes
@@ -31,17 +36,29 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+IS_WIN = sys.platform == "win32"
+IS_MAC = sys.platform == "darwin"
+
 CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude"))
 PROJECTS_DIR = CLAUDE_DIR / "projects"
 CREDS_FILE = CLAUDE_DIR / ".credentials.json"
+KEYCHAIN_SERVICE = "Claude Code-credentials"   # where Claude Code keeps its sign-in on macOS
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+
+if IS_WIN:
+    APP_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "ClaudeUsageMonitor"
+elif IS_MAC:
+    APP_DIR = Path.home() / "Library" / "Application Support" / "ClaudeUsageMonitor"
+else:
+    APP_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / "ClaudeUsageMonitor"
 
 LOG_REFRESH_MS = 3000          # local logs: every 3 s
 LIMITS_REFRESH_S = 60          # plan limits: every 60 s
 RENEW_COOLDOWN_S = 600         # at most one background sign-in renewal per 10 min
 ALERT_THRESHOLDS = (80, 95)    # notify when a plan limit crosses these percentages
-ALERT_STATE_FILE = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "ClaudeUsageMonitor" / "alerts.json"
+ALERT_STATE_FILE = APP_DIR / "alerts.json"
 BLOCK_HOURS = 5
+LAUNCH_AGENT_LABEL = "com.github.terhiman.claude-usage-monitor"
 
 BG = "#1e1f22"
 PANEL = "#2b2d31"
@@ -51,7 +68,35 @@ ACCENT = "#d97757"             # Claude-ish orange
 OK = "#5cb85c"
 WARN = "#f0ad4e"
 BAD = "#d9534f"
-FONT = "Segoe UI"
+FONT = "Segoe UI" if IS_WIN else "Helvetica Neue" if IS_MAC else "DejaVu Sans"
+MONO = "Consolas" if IS_WIN else "Menlo" if IS_MAC else "DejaVu Sans Mono"
+
+
+def read_credentials():
+    """Claude Code's saved sign-in: the macOS Keychain on a Mac, otherwise
+    ~/.claude/.credentials.json. Raises FileNotFoundError if there is none."""
+    if IS_MAC:
+        try:
+            out = subprocess.run(["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"],
+                                 capture_output=True, text=True, timeout=30)
+            if out.returncode == 0 and out.stdout.strip():
+                return json.loads(out.stdout.strip())
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    if CREDS_FILE.exists():
+        return json.loads(CREDS_FILE.read_text(encoding="utf-8"))
+    raise FileNotFoundError("no saved Claude Code sign-in")
+
+
+def mac_notify(title, text):
+    """macOS notification via the built-in osascript (no extra packages)."""
+    def q(s):
+        return '"' + str(s).replace("\\", "\\\\").replace('"', '\\"') + '"'
+    try:
+        subprocess.Popen(["osascript", "-e", f"display notification {q(text)} with title {q(title)}"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
 
 
 def fmt_tokens(n):
@@ -190,27 +235,33 @@ class LimitsFetcher:
         self._lock = threading.Lock()
         threading.Thread(target=self._loop, daemon=True).start()
 
-    def _token(self):
-        creds = json.loads(CREDS_FILE.read_text(encoding="utf-8"))
-        return creds["claudeAiOauth"]["accessToken"]
+    @staticmethod
+    def _oauth_or_none():
+        try:
+            return read_credentials()["claudeAiOauth"]
+        except Exception:
+            return None
 
     @staticmethod
-    def _expired():
-        try:
-            creds = json.loads(CREDS_FILE.read_text(encoding="utf-8"))
-            exp = creds["claudeAiOauth"].get("expiresAt")
-            return bool(exp) and exp / 1000 < time.time()
-        except Exception:
-            return False
+    def _expired(o):
+        exp = (o or {}).get("expiresAt")
+        return bool(exp) and exp / 1000 < time.time()
 
     @staticmethod
     def _claude_exe():
         exe = shutil.which("claude")
         if exe:
             return exe
-        for cand in (Path.home() / ".local" / "bin" / "claude.exe",
-                     Path(os.environ.get("APPDATA", "")) / "npm" / "claude.cmd"):
-            if cand.exists():
+        home = Path.home()
+        # Apps started from the Dock / a login item get a minimal PATH, so look
+        # in the usual install locations too.
+        for cand in (home / ".local" / "bin" / "claude.exe",
+                     Path(os.environ.get("APPDATA", "")) / "npm" / "claude.cmd",
+                     home / ".local" / "bin" / "claude",
+                     home / ".claude" / "local" / "claude",
+                     Path("/opt/homebrew/bin/claude"),
+                     Path("/usr/local/bin/claude")):
+            if cand.is_file():
                 return str(cand)
         return None
 
@@ -237,15 +288,14 @@ class LimitsFetcher:
         except Exception:
             pass
         self.renewals += 1
-        return not self._expired()
+        o = self._oauth_or_none()
+        return bool(o) and not self._expired(o)
 
     @staticmethod
-    def _logged_out():
+    def _logged_out(o):
         """The whole login has ended (not just the short-lived token): only a
         fresh sign-in by the user fixes this, so background renewal is pointless."""
-        try:
-            o = json.loads(CREDS_FILE.read_text(encoding="utf-8"))["claudeAiOauth"]
-        except Exception:
+        if not o:
             return False
         if o.get("loginEnded"):
             return True
@@ -255,22 +305,35 @@ class LimitsFetcher:
         return bool(rexp) and rexp / 1000 < time.time()
 
     def fetch_now(self, _retry=True):
-        if self._logged_out():
+        try:
+            o = read_credentials()["claudeAiOauth"]
+        except FileNotFoundError:
+            with self._lock:
+                self.data = None
+                self.error = "Not signed in to Claude Code - run 'claude' in a terminal and sign in"
+            return
+        except Exception as e:
+            with self._lock:
+                self.error = f"couldn't read Claude Code's sign-in ({type(e).__name__})"
+            return
+        if self._logged_out(o):
             with self._lock:
                 self.data = None
                 self.error = ("Claude Code's login has ended. Open a terminal, run 'claude' "
                               "and sign in (it opens your browser) - the bars come back "
                               "within a minute")
             return
-        if self._expired() and not self._renew_signin():
-            with self._lock:
-                if not (self.error or "").startswith("sign-in expired and"):
-                    self.error = ("sign-in expired and auto-renew failed - run 'claude' in a "
-                                  "terminal once (retrying in 10 min)")
-            return
+        if self._expired(o):
+            if not self._renew_signin():
+                with self._lock:
+                    if not (self.error or "").startswith("sign-in expired and"):
+                        self.error = ("sign-in expired and auto-renew failed - run 'claude' in a "
+                                      "terminal once (retrying in 10 min)")
+                return
+            o = self._oauth_or_none() or o
         try:
             req = urllib.request.Request(USAGE_URL, headers={
-                "Authorization": f"Bearer {self._token()}",
+                "Authorization": f"Bearer {o['accessToken']}",
                 "anthropic-beta": "oauth-2025-04-20",
                 "Content-Type": "application/json",
                 "User-Agent": "claude-usage-monitor/1.0",
@@ -279,9 +342,6 @@ class LimitsFetcher:
                 data = json.loads(resp.read().decode("utf-8"))
             with self._lock:
                 self.data, self.error, self.updated = data, None, datetime.now()
-        except FileNotFoundError:
-            with self._lock:
-                self.error = "Not signed in to Claude Code (no credentials file)"
         except urllib.error.HTTPError as e:
             # Token revoked/rotated early: renew once and retry.
             if e.code == 401 and _retry and self._renew_signin():
@@ -396,7 +456,7 @@ class TrayIcon:
         nid.dwInfoFlags = 0x2                                          # NIIF_WARNING
         _sh32.Shell_NotifyIconW(1, ctypes.byref(nid))
 
-    def set_tip(self, tip):
+    def set_tip(self, tip, short=None):
         if tip != self._tip and self.hwnd:
             self._tip = tip
             _sh32.Shell_NotifyIconW(1, ctypes.byref(self._nid(4)))     # NIM_MODIFY, tip
@@ -422,9 +482,7 @@ class TrayIcon:
         elif cmd == MENU_EXIT:
             self.events.put("exit")
         elif cmd == MENU_TEST:
-            self.notify("Claude usage - test",
-                        "Notifications are working. You'll get one at "
-                        + " and ".join(f"{t}%" for t in ALERT_THRESHOLDS) + " of a limit.")
+            self.events.put("test")
 
     def _wndproc(self, hwnd, msg, wparam, lparam):
         if msg == WM_TRAY:
@@ -472,10 +530,73 @@ class TrayIcon:
             _u32.DispatchMessageW(ctypes.byref(msg))
 
 
+class MacMenuBar:
+    """macOS menu-bar item (shows the session % as its title) with a
+    Show/hide, Test notification and Quit menu. Needs PyObjC
+    (`pip install pyobjc-framework-Cocoa`); without it the app still runs,
+    using the Dock instead. Tk already drives the Cocoa event loop, so the
+    item works alongside Tk's mainloop. Must be created on the main thread."""
+
+    def __init__(self, events):
+        from AppKit import NSMenu, NSMenuItem, NSStatusBar
+        from Foundation import NSObject
+
+        class _Target(NSObject):
+            def toggle_(self, sender):
+                events.put("toggle")
+
+            def test_(self, sender):
+                events.put("test")
+
+            def quit_(self, sender):
+                events.put("exit")
+
+        self.events = events
+        self._target = _Target.alloc().init()
+        self._item = NSStatusBar.systemStatusBar().statusItemWithLength_(-1)  # variable length
+        self._button = self._item.button()
+        self._button.setTitle_("Claude")
+        menu = NSMenu.alloc().init()
+        for title, action in (("Show / hide", "toggle:"), ("Test notification", "test:"),
+                              (None, None), ("Quit Claude Usage Monitor", "quit:")):
+            if title is None:
+                menu.addItem_(NSMenuItem.separatorItem())
+                continue
+            mi = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(title, action, "")
+            mi.setTarget_(self._target)
+            menu.addItem_(mi)
+        self._menu = menu
+        self._item.setMenu_(menu)
+        self._title = "Claude"
+
+    def set_tip(self, tip, short=None):
+        title = short or "Claude"
+        if title != self._title:
+            self._title = title
+            self._button.setTitle_(title)
+        self._button.setToolTip_(tip)
+
+    def notify(self, title, text):
+        mac_notify(title, text)
+
+    def close(self):
+        from AppKit import NSStatusBar
+        NSStatusBar.systemStatusBar().removeStatusItem_(self._item)
+
+
 def already_running():
-    """True if another copy is open (and asks it to show its window)."""
-    if os.name != "nt":
-        return False
+    """True if another copy is open (on Windows it also asks that copy to show)."""
+    if not IS_WIN:
+        try:
+            import fcntl
+            APP_DIR.mkdir(parents=True, exist_ok=True)
+            already_running._lockfile = open(APP_DIR / "instance.lock", "w")
+            fcntl.flock(already_running._lockfile, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return False
+        except BlockingIOError:
+            return True
+        except Exception:
+            return False
     already_running._mutex = _k32.CreateMutexW(None, False, "ClaudeUsageMonitor.SingleInstance")
     if ctypes.get_last_error() != 183:                  # ERROR_ALREADY_EXISTS
         return False
@@ -546,7 +667,11 @@ class App:
         self.root = root
         root.title("Claude Usage")
         try:
-            root.iconbitmap(default=str(Path(__file__).with_name("icon.ico")))
+            if IS_WIN:
+                root.iconbitmap(default=str(Path(__file__).with_name("icon.ico")))
+            else:   # PNG for the Dock (macOS) / window icon (Linux)
+                self._icon_img = tk.PhotoImage(file=str(Path(__file__).with_name("icon.png")))
+                root.iconphoto(True, self._icon_img)
         except Exception:
             pass
         root.configure(bg=BG)
@@ -575,7 +700,7 @@ class App:
         self.limits_status.pack(anchor="w")
 
         # Claude Code tokens
-        cc = section(root, "Claude Code tokens (this PC)")
+        cc = section(root, "Claude Code tokens (this computer)")
         self.stats = {}
         grid = tk.Frame(cc, bg=PANEL)
         grid.pack(fill="x")
@@ -591,7 +716,7 @@ class App:
         grid.columnconfigure(1, weight=1)
         self.block_info = tk.Label(cc, text="", bg=PANEL, fg=MUTED, font=(FONT, 8))
         self.block_info.pack(anchor="w", pady=(4, 0))
-        self.breakdown = tk.Label(cc, text="", bg=PANEL, fg=MUTED, font=("Consolas", 8),
+        self.breakdown = tk.Label(cc, text="", bg=PANEL, fg=MUTED, font=(MONO, 8),
                                   justify="left")
         self.breakdown.pack(anchor="w", pady=(4, 0))
 
@@ -602,7 +727,7 @@ class App:
 
         # Per-model today
         pm = section(root, "Today by model")
-        self.models = tk.Label(pm, text="", bg=PANEL, fg=FG, font=("Consolas", 8), justify="left")
+        self.models = tk.Label(pm, text="", bg=PANEL, fg=FG, font=(MONO, 8), justify="left")
         self.models.pack(anchor="w")
 
         self.footer = tk.Label(root, text="", bg=BG, fg=MUTED, font=(FONT, 7))
@@ -611,16 +736,29 @@ class App:
         self.reader = LogReader()
         self.limits = LimitsFetcher()
 
-        # Tray icon: minimise or close (X) hides to the tray; Exit is in its menu.
+        # Tray icon (Windows) / menu-bar item (macOS): closing or minimising the
+        # window hides it there; Exit/Quit is in its menu.
         self.events = queue.Queue()
         self.alert_state = self._load_alert_state()
         self.tray = None
         try:
-            self.tray = TrayIcon(Path(__file__).with_name("icon.ico"), "Claude Usage", self.events)
-            root.protocol("WM_DELETE_WINDOW", root.withdraw)
-            root.bind("<Unmap>", self._on_unmap)
+            if IS_WIN:
+                self.tray = TrayIcon(Path(__file__).with_name("icon.ico"), "Claude Usage", self.events)
+            elif IS_MAC:
+                self.tray = MacMenuBar(self.events)
         except Exception:
             self.tray = None
+        if self.tray:
+            root.protocol("WM_DELETE_WINDOW", root.withdraw)
+            root.bind("<Unmap>", self._on_unmap)
+        if IS_MAC:
+            # Clicking the Dock icon brings the window back; Cmd+Q quits.
+            root.protocol("WM_DELETE_WINDOW", root.withdraw)
+            try:
+                root.createcommand("::tk::mac::ReopenApplication", self.show)
+                root.createcommand("::tk::mac::Quit", self.exit)
+            except Exception:
+                pass
         self._poll_events()
         self._tick()
 
@@ -642,7 +780,7 @@ class App:
     def _check_alerts(self, data):
         """Notify once per threshold per limit window (a window is identified by
         its reset time, so a new window can alert again)."""
-        if not self.tray:
+        if not (self.tray or IS_MAC):
             return
         changed = False
         for key, label in self.LIMIT_KEYS:
@@ -663,10 +801,16 @@ class App:
             if level >= max(ALERT_THRESHOLDS):
                 title = f"Claude: {label} almost used up ({pct:.0f}%)"
             reset = human_reset(item.get("resets_at"))
-            self.tray.notify(title, (reset[:1].upper() + reset[1:]) if reset
-                             else "Approaching your plan limit")
+            self._notify(title, (reset[:1].upper() + reset[1:]) if reset
+                         else "Approaching your plan limit")
         if changed:
             self._save_alert_state()
+
+    def _notify(self, title, text):
+        if self.tray:
+            self.tray.notify(title, text)
+        elif IS_MAC:
+            mac_notify(title, text)
 
     def _on_unmap(self, event):
         if event.widget is self.root and self.root.state() == "iconic":
@@ -697,6 +841,11 @@ class App:
                         self.show()
                     else:
                         self.root.withdraw()
+                elif ev == "test":
+                    self._notify("Claude usage - test",
+                                 "Notifications are working. You'll get one at "
+                                 + " and ".join(f"{t}%" for t in ALERT_THRESHOLDS)
+                                 + " of a limit.")
                 elif ev == "exit":
                     self.exit()
                     return
@@ -742,16 +891,21 @@ class App:
             self._check_alerts(data)
         if self.tray:
             parts = []
-            for key, short in (("five_hour", "Session"), ("seven_day", "Week")):
+            short = "Claude"                      # menu-bar title on macOS
+            for key, name in (("five_hour", "Session"), ("seven_day", "Week")):
                 item = (data or {}).get(key)
                 if isinstance(item, dict) and item.get("utilization") is not None:
-                    parts.append(f"{short} {float(item['utilization']):.0f}%")
+                    pct = float(item["utilization"])
+                    parts.append(f"{name} {pct:.0f}%")
+                    if key == "five_hour":
+                        short = f"Claude {pct:.0f}%"
             tip = "Claude Usage"
             if parts:
                 tip += " - " + " | ".join(parts)
             elif err:
                 tip += " - plan limits unavailable"
-            self.tray.set_tip(tip)
+                short = "Claude --"
+            self.tray.set_tip(tip, short)
         if err:
             self.limits_status.config(text=f"Plan limits unavailable: {err}", fg=WARN)
         elif updated:
@@ -823,9 +977,48 @@ class App:
         c.create_text(w - 2, 2, anchor="ne", text="now", fill=MUTED, font=(FONT, 7))
 
 
+def launch_agent_path():
+    return Path.home() / "Library" / "LaunchAgents" / f"{LAUNCH_AGENT_LABEL}.plist"
+
+
+def install_login_item():
+    """macOS: start the monitor (hidden, in the menu bar) when you log in."""
+    import plistlib
+    path = launch_agent_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    APP_DIR.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb") as fh:
+        plistlib.dump({
+            "Label": LAUNCH_AGENT_LABEL,
+            "ProgramArguments": [sys.executable, str(Path(__file__).resolve()), "--tray"],
+            "RunAtLoad": True,
+            "ProcessType": "Interactive",
+            "StandardErrorPath": str(APP_DIR / "launchd.log"),
+        }, fh)
+    print(f"Installed: {path}\nThe monitor will start in the menu bar the next time you log in.")
+
+
+def uninstall_login_item():
+    path = launch_agent_path()
+    if path.exists():
+        path.unlink()
+        print(f"Removed: {path}")
+    else:
+        print("No login item was installed.")
+
+
 def main():
+    if "--install-login-item" in sys.argv or "--uninstall-login-item" in sys.argv:
+        if not IS_MAC:
+            print("This option is for macOS. On Windows, see 'Start with Windows' in the README.")
+        elif "--install-login-item" in sys.argv:
+            install_login_item()
+        else:
+            uninstall_login_item()
+        return
     # A second launch (e.g. the desktop shortcut while it sits in the tray)
-    # just brings the running copy's window up.
+    # just brings the running copy's window up (Windows) or exits (macOS:
+    # click the Dock or menu-bar icon of the running copy instead).
     try:
         if already_running():
             return
@@ -840,9 +1033,15 @@ def main():
     except Exception:
         pass
     root = tk.Tk()
+    if IS_MAC:
+        # macOS Tk uses 72 dpi points, which makes text tiny next to Windows.
+        try:
+            root.tk.call("tk", "scaling", 1.33)
+        except Exception:
+            pass
     app = App(root)
-    if "--tray" in sys.argv:          # used by the Windows Startup shortcut
-        if app.tray:
+    if "--tray" in sys.argv:          # used by the Startup shortcut / login item
+        if app.tray or IS_MAC:        # macOS: the Dock icon brings it back
             root.withdraw()
         else:
             root.iconify()
@@ -853,15 +1052,18 @@ if __name__ == "__main__":
     try:
         main()
     except Exception:
-        # pythonw has no console, so record the error and say so on screen.
+        # pythonw / login items have no console, so record the error and say so.
         import traceback
-        log = ALERT_STATE_FILE.parent / "error.log"
+        log = APP_DIR / "error.log"
         try:
             log.parent.mkdir(parents=True, exist_ok=True)
             with open(log, "a", encoding="utf-8") as fh:
                 fh.write(f"\n--- {datetime.now():%Y-%m-%d %H:%M:%S} ---\n{traceback.format_exc()}")
         except Exception:
             pass
-        ctypes.windll.user32.MessageBoxW(
-            None, f"Claude Usage Monitor failed to start.\n\nDetails were saved to:\n{log}",
-            "Claude Usage Monitor", 0x10)
+        msg = f"Claude Usage Monitor failed to start. Details were saved to: {log}"
+        if IS_WIN:
+            ctypes.windll.user32.MessageBoxW(None, msg, "Claude Usage Monitor", 0x10)
+        elif IS_MAC:
+            mac_notify("Claude Usage Monitor", msg)
+        traceback.print_exc()

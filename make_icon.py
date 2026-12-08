@@ -1,4 +1,5 @@
-"""Generates icon.ico (a usage gauge) with no third-party packages.
+"""Generates icon.ico (Windows) and icon.png (macOS/Linux), a usage gauge,
+with no third-party packages.
 Run:  python make_icon.py
 """
 import math
@@ -94,8 +95,8 @@ def main():
         offset += len(img)
     out = Path(__file__).with_name("icon.ico")
     out.write_bytes(header + entries + b"".join(images))
-    Path(__file__).with_name("icon_preview.png").write_bytes(images[0])
-    print("wrote", out)
+    Path(__file__).with_name("icon.png").write_bytes(images[0])   # macOS / Linux
+    print("wrote", out, "and icon.png")
 
 
 if __name__ == "__main__":
