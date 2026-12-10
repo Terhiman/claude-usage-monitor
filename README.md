@@ -2,18 +2,30 @@
 
 A small desktop widget for **Windows and macOS** that shows your Claude usage live: your plan limits (the 5-hour session and weekly %) and your Claude Code token usage. It sits in the system tray (Windows) or the menu bar (macOS) and warns you when you're close to a limit.
 
-## Download
+## Get it
 
-Get the app from the [**Releases**](../../releases/latest) page. There's nothing else to install: Python is bundled in.
+You need [Claude Code](https://claude.com/claude-code), installed and signed in: that's where the app gets its data.
 
-- **Windows:** `ClaudeUsageMonitor-windows.exe`. Double-click to run. The app isn't code-signed, so if SmartScreen says "Windows protected your PC", choose **More info → Run anyway**.
-- **macOS (Apple silicon):** `ClaudeUsageMonitor-macos.zip`. Unzip it and drag **Claude Usage Monitor** into Applications. The app isn't notarised, so the first time, right-click it and choose **Open**.
+### Windows
 
-Then right-click the tray icon (Windows) or click the menu-bar item (macOS) and tick **Start with Windows** / **Start at login** if you want it to start when you sign in.
+Download `ClaudeUsageMonitor-windows.exe` from the [**Releases**](../../releases/latest) page and double-click it. There's nothing else to install: Python is bundled in. The app isn't code-signed, so if SmartScreen says "Windows protected your PC", choose **More info → Run anyway**.
 
-You still need [Claude Code](https://claude.com/claude-code), installed and signed in; that's where the app gets its data.
+Right-click the tray icon and tick **Start with Windows** if you want it to start when you sign in.
 
-Prefer to run from source? See below: on Windows it uses only the Python standard library, and on macOS the menu-bar item needs one optional package (PyObjC).
+### macOS: native Swift app (recommended)
+
+The Mac version is a native SwiftUI menu-bar app in [`macos-swift/`](macos-swift). Build it yourself with Xcode. An app that Xcode builds on your own Mac opens straight away, with no "Open Anyway" step in Privacy & Security.
+
+1. Install Xcode from the App Store and open it once to finish setting it up.
+2. Install Claude Code and sign in: `curl -fsSL https://claude.ai/install.sh | bash`, then run `claude`.
+3. Clone this repository and open the Xcode project in `macos-swift/`.
+4. Choose your Mac as the run destination and press **Run** (⌘R).
+5. When macOS asks whether the app may use the "Claude Code-credentials" Keychain item, click **Always Allow**.
+6. In the menu-bar menu, tick **Start at login** if you want it to start when you log in.
+
+[`macos-swift/SPEC.md`](macos-swift/SPEC.md) describes exactly what the Mac app does and where it gets its data.
+
+The Releases page also has an older Mac build of the Python app (`ClaudeUsageMonitor-macos.zip`). It isn't notarised, so macOS makes you allow it in **System Settings → Privacy & Security → Open Anyway** for every new version. The Swift app avoids that.
 
 ## Features
 
@@ -27,7 +39,9 @@ Prefer to run from source? See below: on Windows it uses only the Python standar
 - **Automatic sign-in renewal:** when Claude Code's saved sign-in has expired, the app has Claude Code renew it with one tiny Haiku request (at most once every 10 minutes).
 - Only one copy runs at a time.
 
-## Running from source
+## Running the Python app from source
+
+The Python app (`claude_usage_monitor.pyw`) is the Windows version. It also runs on macOS, but the Swift app above is the better choice there.
 
 ### Requirements
 
@@ -48,7 +62,7 @@ pythonw claude_usage_monitor.pyw --uninstall-login-item  # stop starting with Wi
 
 Or tick **Start with Windows** in the tray icon's right-click menu.
 
-### macOS
+### macOS (Python version)
 
 ```bash
 pip3 install pyobjc-framework-Cocoa             # optional: adds the menu-bar item
@@ -81,7 +95,7 @@ Your sign-in is only ever sent to Anthropic's own API. The app never changes you
 
 ## Settings
 
-Near the top of `claude_usage_monitor.pyw`:
+Near the top of `claude_usage_monitor.pyw` (the Swift app was specified with the same values; see `macos-swift/SPEC.md`):
 
 ```python
 LOG_REFRESH_MS = 3000          # local logs refresh
@@ -92,7 +106,9 @@ RENEW_COOLDOWN_S = 600         # min seconds between background sign-in renewals
 
 App state (notifications already sent, error log) is kept in `%LOCALAPPDATA%\ClaudeUsageMonitor\` on Windows and `~/Library/Application Support/ClaudeUsageMonitor/` on macOS.
 
-## Building the apps
+## Building the Python apps
+
+The Swift Mac app is built with Xcode (see above). The Python app is packaged with PyInstaller:
 
 ```bash
 pip install pyinstaller                          # macOS: also pyobjc-framework-Cocoa pillow
