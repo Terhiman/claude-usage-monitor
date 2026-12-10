@@ -1,0 +1,90 @@
+name: Build apps
+
+# Run by hand (Actions tab -> Build apps -> Run workflow) to get test builds as
+# downloadable artifacts, or push a tag like v1.0.0 to publish a GitHub Release.
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build tools
+        run: python -m pip install --upgrade pip pyinstaller
+
+      - name: Install macOS extras (menu bar + icon conversion)
+        if: runner.os == 'macOS'
+        run: python -m pip install pyobjc-framework-Cocoa pillow
+
+      - name: Build
+        run: python build.py
+
+      - name: Smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:APPDATA = "$env:RUNNER_TEMP\appdata"
+          $p = Start-Process dist\ClaudeUsageMonitor.exe -ArgumentList '--install-login-item' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "app exited with $($p.ExitCode)" }
+          if (-not (Test-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup\Claude Usage Monitor.lnk")) { throw "login item not created" }
+
+      - name: Smoke test (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          APP="dist/Claude Usage Monitor.app"
+          HOME="$RUNNER_TEMP/home" "$APP/Contents/MacOS/Claude Usage Monitor" --install-login-item
+          test -f "$RUNNER_TEMP/home/Library/LaunchAgents/com.github.terhiman.claude-usage-monitor.plist"
+          find "$APP" -path '*AppKit*' -print -quit | grep -q . || { echo "AppKit (PyObjC) not bundled"; exit 1; }
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Copy-Item dist\ClaudeUsageMonitor.exe ClaudeUsageMonitor-windows.exe
+
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        run: ditto -c -k --keepParent "dist/Claude Usage Monitor.app" ClaudeUsageMonitor-macos.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ClaudeUsageMonitor-${{ runner.os }}
+          path: ClaudeUsageMonitor-*
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cat > notes.md <<'EOF'
+          ## Downloads
+
+          - **Windows:** `ClaudeUsageMonitor-windows.exe`. Double-click to run. If SmartScreen says "Windows protected your PC", choose **More info → Run anyway** (the app isn't code-signed).
+          - **macOS (Apple silicon):** `ClaudeUsageMonitor-macos.zip`. Unzip, drag **Claude Usage Monitor** into Applications, then right-click it → **Open** the first time (the app isn't notarised).
+
+          Requires [Claude Code](https://claude.com/claude-code), installed and signed in. See the README for details.
+          EOF
+          gh release create "$GITHUB_REF_NAME" ClaudeUsageMonitor-* \
+            --repo "$GITHUB_REPOSITORY" --title "Claude Usage Monitor $GITHUB_REF_NAME" --notes-file notes.md

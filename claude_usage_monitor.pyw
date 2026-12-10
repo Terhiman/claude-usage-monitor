@@ -38,6 +38,9 @@ from pathlib import Path
 
 IS_WIN = sys.platform == "win32"
 IS_MAC = sys.platform == "darwin"
+FROZEN = getattr(sys, "frozen", False)          # running as a packaged .exe / .app
+# Bundled files (icons) live in PyInstaller's unpack folder when packaged.
+RES_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 
 CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude"))
 PROJECTS_DIR = CLAUDE_DIR / "projects"
@@ -371,7 +374,7 @@ WM_DESTROY, WM_CLOSE, WM_NULL = 0x0002, 0x0010, 0x0000
 WM_LBUTTONUP, WM_RBUTTONUP = 0x0202, 0x0205
 WM_TRAY = 0x8000 + 1          # WM_APP + 1: tray icon callback
 WM_SHOW_REQUEST = 0x8000 + 2  # WM_APP + 2: a second launch asks us to show
-MENU_SHOW, MENU_EXIT, MENU_TEST = 1, 2, 3
+MENU_SHOW, MENU_EXIT, MENU_TEST, MENU_LOGIN = 1, 2, 3, 4
 
 if os.name == "nt":
     from ctypes import wintypes as W
@@ -469,6 +472,8 @@ class TrayIcon:
         menu = _u32.CreatePopupMenu()
         _u32.AppendMenuW(menu, 0, MENU_SHOW, "Show / hide")
         _u32.AppendMenuW(menu, 0, MENU_TEST, "Test notification")
+        _u32.AppendMenuW(menu, 0x8 if login_item_enabled() else 0,     # MF_CHECKED
+                         MENU_LOGIN, "Start with Windows")
         _u32.AppendMenuW(menu, 0x800, 0, None)                         # separator
         _u32.AppendMenuW(menu, 0, MENU_EXIT, "Exit")
         pt = W.POINT()
@@ -483,6 +488,8 @@ class TrayIcon:
             self.events.put("exit")
         elif cmd == MENU_TEST:
             self.events.put("test")
+        elif cmd == MENU_LOGIN:
+            self.events.put("login_toggle")
 
     def _wndproc(self, hwnd, msg, wparam, lparam):
         if msg == WM_TRAY:
@@ -548,6 +555,9 @@ class MacMenuBar:
             def test_(self, sender):
                 events.put("test")
 
+            def login_(self, sender):
+                events.put("login_toggle")
+
             def quit_(self, sender):
                 events.put("exit")
 
@@ -557,7 +567,9 @@ class MacMenuBar:
         self._button = self._item.button()
         self._button.setTitle_("Claude")
         menu = NSMenu.alloc().init()
+        self._login_item = None
         for title, action in (("Show / hide", "toggle:"), ("Test notification", "test:"),
+                              ("Start at login", "login:"),
                               (None, None), ("Quit Claude Usage Monitor", "quit:")):
             if title is None:
                 menu.addItem_(NSMenuItem.separatorItem())
@@ -565,7 +577,10 @@ class MacMenuBar:
             mi = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(title, action, "")
             mi.setTarget_(self._target)
             menu.addItem_(mi)
+            if action == "login:":
+                self._login_item = mi
         self._menu = menu
+        self.refresh_login_state()
         self._item.setMenu_(menu)
         self._title = "Claude"
 
@@ -578,6 +593,10 @@ class MacMenuBar:
 
     def notify(self, title, text):
         mac_notify(title, text)
+
+    def refresh_login_state(self):
+        if self._login_item is not None:
+            self._login_item.setState_(1 if login_item_enabled() else 0)
 
     def close(self):
         from AppKit import NSStatusBar
@@ -668,9 +687,9 @@ class App:
         root.title("Claude Usage")
         try:
             if IS_WIN:
-                root.iconbitmap(default=str(Path(__file__).with_name("icon.ico")))
+                root.iconbitmap(default=str(RES_DIR / "icon.ico"))
             else:   # PNG for the Dock (macOS) / window icon (Linux)
-                self._icon_img = tk.PhotoImage(file=str(Path(__file__).with_name("icon.png")))
+                self._icon_img = tk.PhotoImage(file=str(RES_DIR / "icon.png"))
                 root.iconphoto(True, self._icon_img)
         except Exception:
             pass
@@ -743,7 +762,7 @@ class App:
         self.tray = None
         try:
             if IS_WIN:
-                self.tray = TrayIcon(Path(__file__).with_name("icon.ico"), "Claude Usage", self.events)
+                self.tray = TrayIcon(RES_DIR / "icon.ico", "Claude Usage", self.events)
             elif IS_MAC:
                 self.tray = MacMenuBar(self.events)
         except Exception:
@@ -846,6 +865,14 @@ class App:
                                  "Notifications are working. You'll get one at "
                                  + " and ".join(f"{t}%" for t in ALERT_THRESHOLDS)
                                  + " of a limit.")
+                elif ev == "login_toggle":
+                    try:
+                        set_login_item(not login_item_enabled())
+                    except Exception as e:
+                        self._notify("Claude Usage Monitor",
+                                     f"Couldn't change Start at login: {type(e).__name__}")
+                    if hasattr(self.tray, "refresh_login_state"):
+                        self.tray.refresh_login_state()
                 elif ev == "exit":
                     self.exit()
                     return
@@ -981,41 +1008,75 @@ def launch_agent_path():
     return Path.home() / "Library" / "LaunchAgents" / f"{LAUNCH_AGENT_LABEL}.plist"
 
 
-def install_login_item():
-    """macOS: start the monitor (hidden, in the menu bar) when you log in."""
-    import plistlib
-    path = launch_agent_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    APP_DIR.mkdir(parents=True, exist_ok=True)
-    with open(path, "wb") as fh:
-        plistlib.dump({
-            "Label": LAUNCH_AGENT_LABEL,
-            "ProgramArguments": [sys.executable, str(Path(__file__).resolve()), "--tray"],
-            "RunAtLoad": True,
-            "ProcessType": "Interactive",
-            "StandardErrorPath": str(APP_DIR / "launchd.log"),
-        }, fh)
-    print(f"Installed: {path}\nThe monitor will start in the menu bar the next time you log in.")
+def startup_shortcut_path():
+    return (Path(os.environ.get("APPDATA", Path.home())) / "Microsoft" / "Windows" / "Start Menu"
+            / "Programs" / "Startup" / "Claude Usage Monitor.lnk")
 
 
-def uninstall_login_item():
-    path = launch_agent_path()
-    if path.exists():
-        path.unlink()
-        print(f"Removed: {path}")
-    else:
-        print("No login item was installed.")
+def launch_command():
+    """How to start this copy of the monitor: the packaged app itself, or
+    Python + this script (pythonw on Windows so no console window opens)."""
+    if FROZEN:
+        return [sys.executable]
+    exe = Path(sys.executable)
+    if IS_WIN and exe.with_name("pythonw.exe").exists():
+        exe = exe.with_name("pythonw.exe")
+    return [str(exe), str(Path(__file__).resolve())]
+
+
+def login_item_enabled():
+    if IS_WIN:
+        return startup_shortcut_path().exists()
+    if IS_MAC:
+        return launch_agent_path().exists()
+    return False
+
+
+def set_login_item(enabled):
+    """Start (hidden in the tray / menu bar) when you sign in, or stop doing so."""
+    if IS_WIN:
+        lnk = startup_shortcut_path()
+        if not enabled:
+            lnk.unlink(missing_ok=True)
+            return
+        cmd = launch_command()
+        env = dict(os.environ, CUM_LNK=str(lnk), CUM_TARGET=cmd[0],
+                   CUM_ARGS=" ".join(f'"{a}"' for a in cmd[1:]) + " --tray",
+                   CUM_DIR=str(Path(cmd[-1]).parent),
+                   CUM_ICON=(f"{cmd[0]},0" if FROZEN else f"{RES_DIR / 'icon.ico'},0"))
+        ps = ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:CUM_LNK);"
+              "$s.TargetPath=$env:CUM_TARGET;$s.Arguments=$env:CUM_ARGS.Trim();"
+              "$s.WorkingDirectory=$env:CUM_DIR;$s.IconLocation=$env:CUM_ICON;"
+              "$s.Description='Live Claude usage monitor';$s.Save()")
+        lnk.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                       env=env, timeout=60, check=True, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    elif IS_MAC:
+        import plistlib
+        path = launch_agent_path()
+        if not enabled:
+            path.unlink(missing_ok=True)
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        APP_DIR.mkdir(parents=True, exist_ok=True)
+        with open(path, "wb") as fh:
+            plistlib.dump({
+                "Label": LAUNCH_AGENT_LABEL,
+                "ProgramArguments": launch_command() + ["--tray"],
+                "RunAtLoad": True,
+                "ProcessType": "Interactive",
+                "StandardErrorPath": str(APP_DIR / "launchd.log"),
+            }, fh)
 
 
 def main():
-    if "--install-login-item" in sys.argv or "--uninstall-login-item" in sys.argv:
-        if not IS_MAC:
-            print("This option is for macOS. On Windows, see 'Start with Windows' in the README.")
-        elif "--install-login-item" in sys.argv:
-            install_login_item()
-        else:
-            uninstall_login_item()
-        return
+    for flag, value in (("--install-login-item", True), ("--uninstall-login-item", False)):
+        if flag in sys.argv:
+            set_login_item(value)
+            print("Start at login is now", "on" if login_item_enabled() else "off")
+            return
     # A second launch (e.g. the desktop shortcut while it sits in the tray)
     # just brings the running copy's window up (Windows) or exits (macOS:
     # click the Dock or menu-bar icon of the running copy instead).
