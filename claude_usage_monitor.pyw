@@ -26,6 +26,7 @@ import json
 import os
 import queue
 import shutil
+import ssl
 import subprocess
 import sys
 import threading
@@ -75,19 +76,56 @@ FONT = "Segoe UI" if IS_WIN else "Helvetica Neue" if IS_MAC else "DejaVu Sans"
 MONO = "Consolas" if IS_WIN else "Menlo" if IS_MAC else "DejaVu Sans Mono"
 
 
+_SSL_CTX = None
+
+
+def ssl_context():
+    """HTTPS settings with a usable list of trusted certificates. A packaged
+    (PyInstaller) or python.org Python on macOS has none of its own, so every
+    HTTPS request would fail; use certifi's list if bundled, else the Mac's
+    own root certificates."""
+    global _SSL_CTX
+    if _SSL_CTX is None:
+        ctx = ssl.create_default_context()
+        try:
+            import certifi
+            ctx.load_verify_locations(cafile=certifi.where())
+        except Exception:
+            if IS_MAC:
+                try:
+                    pem = subprocess.run(
+                        ["security", "find-certificate", "-a", "-p",
+                         "/System/Library/Keychains/SystemRootCertificates.keychain"],
+                        capture_output=True, text=True, timeout=30).stdout
+                    if pem:
+                        ctx.load_verify_locations(cadata=pem)
+                except Exception:
+                    pass
+        _SSL_CTX = ctx
+    return _SSL_CTX
+
+
 def read_credentials():
     """Claude Code's saved sign-in: the macOS Keychain on a Mac, otherwise
-    ~/.claude/.credentials.json. Raises FileNotFoundError if there is none."""
+    ~/.claude/.credentials.json. Raises FileNotFoundError if there is none,
+    PermissionError if macOS refused access to the Keychain item."""
+    keychain_problem = None
     if IS_MAC:
         try:
             out = subprocess.run(["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"],
-                                 capture_output=True, text=True, timeout=30)
+                                 capture_output=True, text=True, timeout=60)
             if out.returncode == 0 and out.stdout.strip():
                 return json.loads(out.stdout.strip())
-        except (OSError, subprocess.TimeoutExpired):
+            if out.returncode != 44:            # 44 = item not found
+                keychain_problem = out.returncode
+        except subprocess.TimeoutExpired:
+            keychain_problem = "timed out waiting for the Keychain prompt"
+        except OSError:
             pass
     if CREDS_FILE.exists():
         return json.loads(CREDS_FILE.read_text(encoding="utf-8"))
+    if keychain_problem is not None:
+        raise PermissionError(keychain_problem)
     raise FileNotFoundError("no saved Claude Code sign-in")
 
 
@@ -315,6 +353,12 @@ class LimitsFetcher:
                 self.data = None
                 self.error = "Not signed in to Claude Code - run 'claude' in a terminal and sign in"
             return
+        except PermissionError as e:
+            with self._lock:
+                self.data = None
+                self.error = ("macOS didn't allow access to Claude Code's sign-in in the Keychain "
+                              f"({e}). Click Refresh and choose 'Always Allow' when macOS asks.")
+            return
         except Exception as e:
             with self._lock:
                 self.error = f"couldn't read Claude Code's sign-in ({type(e).__name__})"
@@ -341,7 +385,7 @@ class LimitsFetcher:
                 "Content-Type": "application/json",
                 "User-Agent": "claude-usage-monitor/1.0",
             })
-            with urllib.request.urlopen(req, timeout=15) as resp:
+            with urllib.request.urlopen(req, timeout=15, context=ssl_context()) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             with self._lock:
                 self.data, self.error, self.updated = data, None, datetime.now()
@@ -354,7 +398,7 @@ class LimitsFetcher:
                               if e.code in (401, 403) else f"HTTP {e.code}")
         except Exception as e:
             with self._lock:
-                self.error = f"{type(e).__name__}: {e}"[:80]
+                self.error = f"{type(e).__name__}: {e}"[:160]
 
     def _loop(self):
         while True:
@@ -694,8 +738,12 @@ class App:
         except Exception:
             pass
         root.configure(bg=BG)
-        root.geometry("340x720")
-        root.minsize(300, 400)
+        if IS_MAC:                     # larger text on macOS needs a wider window
+            root.geometry("430x900")
+            root.minsize(380, 480)
+        else:
+            root.geometry("340x720")
+            root.minsize(300, 400)
         self.topmost = tk.BooleanVar(value=True)
         root.attributes("-topmost", True)
 
@@ -705,7 +753,9 @@ class App:
         tk.Checkbutton(hdr, text="On top", variable=self.topmost, command=self._toggle_top,
                        bg=BG, fg=MUTED, selectcolor=PANEL, activebackground=BG,
                        activeforeground=FG, font=(FONT, 8)).pack(side="right")
-        tk.Button(hdr, text="Refresh", command=self._force_refresh, bg=PANEL, fg=FG,
+        # macOS draws native light buttons and ignores bg, so the text must be dark.
+        tk.Button(hdr, text="Refresh", command=self._force_refresh, bg=PANEL,
+                  fg="black" if IS_MAC else FG,
                   relief="flat", font=(FONT, 8), activebackground="#3a3c42").pack(side="right", padx=4)
 
         # Plan limits
@@ -715,7 +765,8 @@ class App:
             b = Bar(lim, label)
             self.bars[key] = b
         self.limits_status = tk.Label(lim, text="Loading...", bg=PANEL, fg=MUTED,
-                                      font=(FONT, 8), wraplength=290, justify="left")
+                                      font=(FONT, 8), wraplength=370 if IS_MAC else 290,
+                                      justify="left")
         self.limits_status.pack(anchor="w")
 
         # Claude Code tokens
@@ -1071,7 +1122,25 @@ def set_login_item(enabled):
             }, fh)
 
 
+def check_connection():
+    """Diagnostic: can this copy make an HTTPS request to Anthropic? Sends no
+    sign-in, so any HTTP reply (normally 401) means the connection works."""
+    try:
+        urllib.request.urlopen(urllib.request.Request(USAGE_URL, headers={
+            "User-Agent": "claude-usage-monitor/1.0"}), timeout=20, context=ssl_context())
+        print("Connection OK")
+        return 0
+    except urllib.error.HTTPError as e:
+        print(f"Connection OK (server replied HTTP {e.code}, expected without a sign-in)")
+        return 0
+    except Exception as e:
+        print(f"Connection FAILED: {type(e).__name__}: {e}")
+        return 1
+
+
 def main():
+    if "--check-connection" in sys.argv:
+        sys.exit(check_connection())
     for flag, value in (("--install-login-item", True), ("--uninstall-login-item", False)):
         if flag in sys.argv:
             set_login_item(value)
@@ -1095,9 +1164,10 @@ def main():
         pass
     root = tk.Tk()
     if IS_MAC:
-        # macOS Tk uses 72 dpi points, which makes text tiny next to Windows.
+        # macOS Tk uses 72 dpi points, which makes text tiny; scale every font up
+        # so the smallest text is about 12-13 px, like normal Mac app text.
         try:
-            root.tk.call("tk", "scaling", 1.33)
+            root.tk.call("tk", "scaling", 1.6)
         except Exception:
             pass
     app = App(root)

@@ -1,6 +1,6 @@
 """Builds the standalone app with PyInstaller (same settings locally and in CI).
 
-    pip install pyinstaller          (macOS: also pyobjc-framework-Cocoa pillow)
+    pip install pyinstaller          (macOS: also pyobjc-framework-Cocoa pillow certifi)
     python build.py
 
 Windows -> dist/ClaudeUsageMonitor.exe          (single file)
@@ -9,7 +9,7 @@ macOS   -> dist/Claude Usage Monitor.app        (zip it with `ditto` to share)
 import subprocess
 import sys
 
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
 
 args = [
     sys.executable, "-m", "PyInstaller", "claude_usage_monitor.pyw",
@@ -26,6 +26,7 @@ elif sys.platform == "darwin":
         "--icon", "icon.png",                       # converted to .icns (needs Pillow)
         "--osx-bundle-identifier", "com.github.terhiman.claude-usage-monitor",
         "--hidden-import", "AppKit", "--hidden-import", "Foundation",
+        "--hidden-import", "certifi",                # trusted certificates for HTTPS
     ]
 else:
     args += ["--onefile", "--name", "claude-usage-monitor"]

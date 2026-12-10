@@ -29,7 +29,7 @@ jobs:
 
       - name: Install macOS extras (menu bar + icon conversion)
         if: runner.os == 'macOS'
-        run: python -m pip install pyobjc-framework-Cocoa pillow
+        run: python -m pip install pyobjc-framework-Cocoa pillow certifi
 
       - name: Build
         run: python build.py
@@ -42,6 +42,8 @@ jobs:
           $p = Start-Process dist\ClaudeUsageMonitor.exe -ArgumentList '--install-login-item' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "app exited with $($p.ExitCode)" }
           if (-not (Test-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup\Claude Usage Monitor.lnk")) { throw "login item not created" }
+          $p = Start-Process dist\ClaudeUsageMonitor.exe -ArgumentList '--check-connection' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "HTTPS check failed" }
 
       - name: Smoke test (macOS)
         if: runner.os == 'macOS'
@@ -50,6 +52,8 @@ jobs:
           HOME="$RUNNER_TEMP/home" "$APP/Contents/MacOS/Claude Usage Monitor" --install-login-item
           test -f "$RUNNER_TEMP/home/Library/LaunchAgents/com.github.terhiman.claude-usage-monitor.plist"
           find "$APP" -path '*AppKit*' -print -quit | grep -q . || { echo "AppKit (PyObjC) not bundled"; exit 1; }
+          # The packaged app must be able to make HTTPS requests (plan limits).
+          "$APP/Contents/MacOS/Claude Usage Monitor" --check-connection
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
