@@ -9,7 +9,7 @@ macOS   -> dist/Claude Usage Monitor.app        (zip it with `ditto` to share)
 import subprocess
 import sys
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 
 args = [
     sys.executable, "-m", "PyInstaller", "claude_usage_monitor.pyw",
@@ -43,3 +43,8 @@ if sys.platform == "darwin":
                 NSHumanReadableCopyright="MIT licence")
     with open(plist, "wb") as fh:
         plistlib.dump(info, fh)
+    # Editing Info.plist breaks the ad-hoc signature PyInstaller applied, and
+    # macOS then calls the downloaded app "damaged". Sign it again, then check.
+    app = "dist/Claude Usage Monitor.app"
+    subprocess.run(["codesign", "--force", "--deep", "--sign", "-", app], check=True)
+    subprocess.run(["codesign", "--verify", "--deep", "--strict", "--verbose=2", app], check=True)

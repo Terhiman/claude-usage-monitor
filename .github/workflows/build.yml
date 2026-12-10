@@ -58,7 +58,13 @@ jobs:
 
       - name: Package (macOS)
         if: runner.os == 'macOS'
-        run: ditto -c -k --keepParent "dist/Claude Usage Monitor.app" ClaudeUsageMonitor-macos.zip
+        run: |
+          ditto -c -k --keepParent "dist/Claude Usage Monitor.app" ClaudeUsageMonitor-macos.zip
+          # Unzip a copy and check the signature survived, as a user would get it.
+          mkdir -p "$RUNNER_TEMP/unzipped"
+          ditto -x -k ClaudeUsageMonitor-macos.zip "$RUNNER_TEMP/unzipped"
+          codesign --verify --deep --strict --verbose=2 "$RUNNER_TEMP/unzipped/Claude Usage Monitor.app"
+          /usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "$RUNNER_TEMP/unzipped/Claude Usage Monitor.app/Contents/Info.plist"
 
       - uses: actions/upload-artifact@v4
         with:
